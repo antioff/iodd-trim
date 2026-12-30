@@ -27,7 +27,7 @@
 
 Name: iodd-trim
 Version: 0.1
-Release: alt1
+Release: alt2
 Summary: TRIM for SSDs in iODD and other USB enclosures
 License: MIT
 Group: System/Configuration/Hardware
@@ -41,7 +41,7 @@ BuildRequires(pre): rpm-build-python3
 # для %%check: окно и образы дисков
 BuildRequires: python3-module-PyQt6 ntfs-3g dosfstools exfatprogs mtools
 
-Requires: python3-module-PyQt6 polkit icon-theme-hicolor
+Requires: python3-module-PyQt6 polkit mount icon-theme-hicolor
 
 %description
 iodd-trim tells the SSD inside an iODD or another USB enclosure which
@@ -75,5 +75,8 @@ python3 tests/check-gui.py ./iodd-trim
 %_datadir/polkit-1/actions/org.altlinux.iodd-trim.policy
 
 %changelog
+* Wed Dec 30 2026 antioff <nobody@altlinux.org> 0.1-alt2
+- Requires mount: umount is needed by --unmount.
+
 * Wed Dec 30 2026 antioff <nobody@altlinux.org> 0.1-alt1
 - Initial build for p11 (AltLinux).
