@@ -1,0 +1,1033 @@
+#!/usr/bin/python3
+# iodd-trim-cli: TRIM для SSD во внешних USB-боксах (iODD и другие).
+#
+# Зачем отдельная программа. fstrim работает, только если мост USB объявил
+# команду SCSI UNMAP. Многие мосты её не объявляют, но пропускают команды ATA
+# насквозь (SAT, ATA PASS-THROUGH), и через них SSD принимает DATA SET
+# MANAGEMENT / TRIM. Ядро этим путём для USB не пользуется.
+#
+# Как считается свободное место. Раздел отключён, весь диск открыт с O_EXCL
+# (пока программа работает, его нельзя подключить). Карта занятых кластеров
+# читается прямо с диска: NTFS ($Bitmap), exFAT (Allocation Bitmap), FAT32 (FAT).
+# Для NTFS и exFAT она сверяется со списком кластеров всех файлов: если файл
+# лежит в «свободном» месте, программа отказывается работать.
+#
+# Контроль во время работы: до TRIM читаются образцы занятых мест (в том числе
+# вплотную к очищаемым участкам), после первой же команды и в конце они
+# сравниваются. Расхождение сразу останавливает работу.
+import argparse
+import array
+import bisect
+import ctypes
+import errno
+import fcntl
+import json
+import mmap
+import os
+import random
+import re
+import select
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+VERSION = "0.1"
+SG_IO, BLKFLSBUF, BLKGETSIZE64, BLKSSZGET, BLKRRPART = 0x2285, 0x1261, 0x80081272, 0x1268, 0x125F
+TO_DEV, FROM_DEV, NO_DATA = -2, -3, -1
+
+
+class Fail(Exception):
+    """Ошибка с понятным пользователю текстом."""
+
+
+class NeedRoot(Exception):
+    """Ядро не пускает к командам диска без прав администратора."""
+
+
+def human(n):
+    for u in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024:
+            return (f"{n:.0f} {u}" if u == "Б" else f"{n:.1f} {u}").replace(".", ",")
+        n /= 1024
+    return f"{n:.2f} ТБ".replace(".", ",")
+
+
+# ---------------------------------------------------------------- SCSI и ATA
+
+class SgHdr(ctypes.Structure):
+    _fields_ = [
+        ("interface_id", ctypes.c_int), ("dxfer_direction", ctypes.c_int),
+        ("cmd_len", ctypes.c_ubyte), ("mx_sb_len", ctypes.c_ubyte),
+        ("iovec_count", ctypes.c_ushort), ("dxfer_len", ctypes.c_uint),
+        ("dxferp", ctypes.c_void_p), ("cmdp", ctypes.c_void_p), ("sbp", ctypes.c_void_p),
+        ("timeout", ctypes.c_uint), ("flags", ctypes.c_uint), ("pack_id", ctypes.c_int),
+        ("usr_ptr", ctypes.c_void_p), ("status", ctypes.c_ubyte),
+        ("masked_status", ctypes.c_ubyte), ("msg_status", ctypes.c_ubyte),
+        ("sb_len_wr", ctypes.c_ubyte), ("host_status", ctypes.c_ushort),
+        ("driver_status", ctypes.c_ushort), ("resid", ctypes.c_int),
+        ("duration", ctypes.c_uint), ("info", ctypes.c_uint)]
+
+
+def scsi(fd, cdb, data=b"", size=0, timeout=10):
+    """Команда SCSI. data отправляется на диск, size байт читается с него."""
+    n = len(data) or size
+    buf = ctypes.create_string_buffer(bytes(data), n) if data else ctypes.create_string_buffer(max(n, 1))
+    cmd = ctypes.create_string_buffer(bytes(cdb), len(cdb))
+    sense = ctypes.create_string_buffer(64)
+    h = SgHdr(interface_id=ord("S"), cmd_len=len(cdb), mx_sb_len=64, dxfer_len=n,
+              dxfer_direction=TO_DEV if data else FROM_DEV if size else NO_DATA,
+              dxferp=ctypes.addressof(buf), cmdp=ctypes.addressof(cmd),
+              sbp=ctypes.addressof(sense), timeout=timeout * 1000)
+    try:
+        fcntl.ioctl(fd, SG_IO, h)
+    except PermissionError:
+        raise NeedRoot
+    except OSError as e:
+        raise Fail(f"команда не выполнена: {e.strerror}")
+    # драйвер usb-storage ставит driver_status 8 (sense), это не ошибка сама по себе
+    if h.status or h.host_status or (h.driver_status & 7):
+        s = sense.raw[:max(h.sb_len_wr, 18)]
+        key, asc = (s[1] & 15, s[2]) if s[0] & 0x7E == 0x72 else (s[2] & 15, s[12])
+        raise Fail(f"устройство отклонило команду {cdb[0]:02X}h (статус {h.status:02X}h, "
+                   f"связь {h.host_status:02X}h, sense {key:X}/{asc:02X})")
+    return buf.raw[:n - max(h.resid, 0)] if size else b""
+
+
+def vpd(fd, page):
+    try:
+        d = scsi(fd, [0x12, 1, page, 0, 255, 0], size=255)
+    except Fail:
+        return b""
+    # некоторые мосты на любой запрос отвечают обычным INQUIRY
+    return d[:4 + struct.unpack(">H", d[2:4])[0]] if len(d) >= 4 and d[1] == page else b""
+
+
+def ata(fd, command, lba=0, count=0, feature=0, data=b"", size=0, timeout=60):
+    """Команда ATA (48 бит) через ATA PASS-THROUGH (16)."""
+    # протокол: 4 PIO чтение, 6 DMA; длина в поле count, в блоках
+    proto = 6 if data else 4
+    b = lba.to_bytes(6, "little")
+    cdb = [0x85, proto << 1 | 1, 0x0E if size else 0x06, feature >> 8, feature & 255,
+           count >> 8, count & 255, b[3], b[0], b[4], b[1], b[5], b[2], 0x40, command, 0]
+    return scsi(fd, cdb, data, size, timeout)
+
+
+class Identify:
+    def __init__(self, raw):
+        w = struct.unpack("<256H", raw)
+        if w[255] & 255 == 0xA5 and sum(raw) & 255:
+            raise Fail("ответ IDENTIFY DEVICE повреждён")
+
+        def text(a, b):
+            return b"".join(struct.pack(">H", x) for x in w[a:b]).decode("ascii", "replace").strip("\0 ")
+        self.serial, self.firmware, self.model = text(10, 20), text(23, 27), text(27, 47)
+        self.sectors = w[100] | w[101] << 16 | w[102] << 32 | w[103] << 48
+        if not self.sectors:
+            self.sectors = w[60] | w[61] << 16
+        self.sector = 512
+        if w[106] & 0xD000 == 0x5000:
+            self.sector = 2 * (w[117] | w[118] << 16)
+        self.trim = bool(w[169] & 1)
+        self.zeroes = bool(w[69] & 0x4000 and w[69] & 0x20)
+        self.ssd = w[217] == 1
+        if not self.model or not self.sectors:
+            raise Fail("мост не передал ответ IDENTIFY DEVICE")
+
+
+# ---------------------------------------------------------------- диск
+
+class Disk:
+    """Диск или файл образа. Чтение мимо кэша (O_DIRECT), если это устройство."""
+
+    def __init__(self, path, excl=False, write=False, wait=0):
+        self.path = path
+        st = os.stat(path)
+        self.block = stat.S_ISBLK(st.st_mode)
+        flags = (os.O_RDWR if write else os.O_RDONLY) | os.O_CLOEXEC
+        if self.block:
+            flags |= os.O_DIRECT | (os.O_EXCL if excl else 0)
+        end = time.time() + wait
+        while True:
+            try:
+                self.fd = os.open(path, flags)
+                break
+            except OSError as e:
+                # ntfs-3g дописывает данные ещё какое-то время после umount
+                if e.errno == errno.EBUSY and time.time() < end:
+                    time.sleep(0.5)
+                    continue
+                if e.errno == errno.EBUSY:
+                    raise Fail(f"{path} занят: отключите его разделы и закройте программы, "
+                               "которые с ним работают")
+                if e.errno == errno.EACCES:
+                    raise Fail(f"нет прав на {path}: запустите от root")
+                raise Fail(f"{path}: {e.strerror}")
+        if self.block:
+            b = bytearray(8)
+            fcntl.ioctl(self.fd, BLKGETSIZE64, b)
+            self.size = struct.unpack("Q", b)[0]
+            b = bytearray(4)
+            fcntl.ioctl(self.fd, BLKSSZGET, b)
+            self.sector = struct.unpack("I", b)[0]
+        else:
+            self.size, self.sector = st.st_size, 512
+        self.map = mmap.mmap(-1, 4 << 20)
+
+    def close(self):
+        os.close(self.fd)
+
+    def read(self, off, n):
+        if off < 0 or off + n > self.size:
+            raise Fail("структура файловой системы выходит за границы диска")
+        a, out, skip = off & ~4095, bytearray(), off & 4095
+        while len(out) < skip + n:
+            want = min(len(self.map), (skip + n - len(out) + 4095) & ~4095)
+            try:
+                got = os.preadv(self.fd, [memoryview(self.map)[:want]], a)
+            except OSError as e:
+                raise Fail(f"ошибка чтения {self.path}, смещение {a}: {e.strerror}")
+            if not got:
+                raise Fail(f"{self.path}: чтение оборвалось")
+            out += self.map[:got]
+            a += got
+        return bytes(out[skip:skip + n])
+
+
+# ---------------------------------------------------------------- файловые системы
+
+class Bits:
+    """Карта занятых кластеров (бит 1: занят)."""
+
+    def __init__(self, n):
+        self.n, self.b = n, bytearray((n + 7) // 8)
+
+    def mark(self, first, count):
+        if first < 0 or count < 0 or first + count > self.n:
+            raise Fail("файл ссылается за конец раздела: проверьте раздел в Windows (chkdsk)")
+        end = first + count
+        while first < end and first & 7:
+            self.b[first >> 3] |= 1 << (first & 7)
+            first += 1
+        k = (end - first) >> 3
+        if k > 0:
+            self.b[first >> 3:(first >> 3) + k] = b"\xff" * k
+            first += k * 8
+        while first < end:
+            self.b[first >> 3] |= 1 << (first & 7)
+            first += 1
+
+
+def check_marked(used, bitmap):
+    """Каждый кластер файлов должен быть занят и в карте раздела."""
+    for i in range(0, len(used), 1 << 20):
+        u = int.from_bytes(used[i:i + (1 << 20)], "little")
+        m = int.from_bytes(bitmap[i:i + (1 << 20)], "little")
+        if u & ~m:
+            raise Fail("карта свободного места не совпадает с файлами: часть файлов лежит в "
+                       "«свободном» месте. Проверьте раздел в Windows (chkdsk /f) и повторите")
+
+
+def free_runs(bitmap, n):
+    """Участки свободных кластеров (начало, длина). Отдельные свободные
+    кластеры между занятыми пропускаются: ищутся целые нулевые байты карты."""
+    out = []
+    for m in re.finditer(rb"\x00+", bitmap):
+        a, b = m.start() * 8, m.end() * 8
+        while a > 0 and not bitmap[(a - 1) >> 3] >> ((a - 1) & 7) & 1:
+            a -= 1
+        while b < n and not bitmap[b >> 3] >> (b & 7) & 1:
+            b += 1
+        b = min(b, n)
+        if b > a:
+            out.append((a, b - a))
+    return out
+
+
+def ntfs_record(raw, sector):
+    """Запись MFT: проверить подпись и вернуть на место концы секторов."""
+    if raw[:4] != b"FILE":
+        return None
+    r = bytearray(raw)
+    uo, un = struct.unpack_from("<HH", r, 4)
+    if un != len(r) // 512 + 1 or uo + 2 * un > len(r):
+        raise Fail("NTFS: повреждённая запись MFT")
+    for i in range(1, un):
+        if r[i * 512 - 2:i * 512] != r[uo:uo + 2]:
+            raise Fail("NTFS: недописанная запись MFT, проверьте раздел в Windows (chkdsk /f)")
+        r[i * 512 - 2:i * 512] = r[uo + 2 * i:uo + 2 * i + 2]
+    return r
+
+
+def ntfs_attrs(r):
+    """Атрибуты записи: (тип, имя, данные или None, первый VCN, участки, размер)."""
+    p, end = struct.unpack_from("<H", r, 0x14)[0], min(struct.unpack_from("<I", r, 0x18)[0], len(r))
+    while p + 8 <= end:
+        t, ln = struct.unpack_from("<II", r, p)
+        if t == 0xFFFFFFFF:
+            return
+        if ln < 24 or p + ln > end:
+            raise Fail("NTFS: повреждённый атрибут в MFT")
+        nl, no = r[p + 9], struct.unpack_from("<H", r, p + 10)[0]
+        name = bytes(r[p + no:p + no + 2 * nl]).decode("utf-16le", "replace")
+        if not r[p + 8]:
+            vl, vo = struct.unpack_from("<IH", r, p + 16)
+            yield t, name, bytes(r[p + vo:p + vo + vl]), 0, [], vl
+        else:
+            low, _, ro = struct.unpack_from("<QQH", r, p + 16)
+            size = struct.unpack_from("<Q", r, p + 48)[0] if low == 0 else 0
+            runs, q, lcn = [], p + ro, 0
+            while q < p + ln and r[q]:
+                a, b = r[q] & 15, r[q] >> 4
+                if not a or a > 8 or b > 8 or q + 1 + a + b > p + ln:
+                    raise Fail("NTFS: повреждённый список участков файла")
+                cnt = int.from_bytes(r[q + 1:q + 1 + a], "little")
+                if b:
+                    lcn += int.from_bytes(r[q + 1 + a:q + 1 + a + b], "little", signed=True)
+                    runs.append((lcn, cnt))
+                else:
+                    runs.append((None, cnt))   # дыра разреженного файла
+                q += 1 + a + b
+            yield t, name, None, low, runs, size
+        p += ln
+
+
+def ntfs(rd, size):
+    bs = rd(0, 512)
+    sec, spc = struct.unpack_from("<HB", bs, 11)
+    if spc > 0x80:
+        spc = 1 << (256 - spc)
+    if sec not in (512, 1024, 2048, 4096) or not spc:
+        raise Fail("NTFS: неверный загрузочный сектор")
+    cl = sec * spc
+    total, mft = struct.unpack_from("<QQ", bs, 0x28)
+    n = total // spc
+    if not n or total * sec > size:
+        raise Fail("NTFS: размер в загрузочном секторе больше раздела")
+    k = struct.unpack_from("<b", bs, 0x40)[0]
+    rs = k * cl if k > 0 else 1 << -k
+
+    # Участки самой MFT и карты $Bitmap. Сильно разбитая MFT описана в
+    # нескольких записях, они лежат в её же начале: читаем, пока не соберём всё.
+    def collect(want, pieces, first):
+        seen, idx = {}, 0
+        while idx * rs < min(sum(c for _, c in pieces) * cl, 1 << 26):
+            raw = mft_read(pieces, idx * rs, rs)
+            r = ntfs_record(raw, sec)
+            if r and struct.unpack_from("<H", r, 0x16)[0] & 1:
+                base = struct.unpack_from("<Q", r, 0x20)[0] & 0xFFFFFFFFFFFF
+                if idx == want or base == want:
+                    for t, name, data, low, runs, ln in ntfs_attrs(r):
+                        if t == 0x80 and not name and data is None:
+                            seen[low] = (runs, ln)
+                    out, vcn = [], 0
+                    while vcn in seen and seen[vcn][0]:
+                        out += seen[vcn][0]
+                        vcn += sum(c for _, c in seen[vcn][0])
+                    if 0 in seen and vcn * cl >= seen[0][1]:
+                        return out, seen[0][1]
+                    if first and out:
+                        pieces = out
+            idx += 1
+        raise Fail("NTFS: не удалось прочитать таблицу файлов целиком")
+
+    def mft_read(pieces, off, ln):
+        out = b""
+        for lcn, cnt in pieces:
+            b = cnt * cl
+            if off < b:
+                if lcn is None:
+                    raise Fail("NTFS: дыра в служебном файле")
+                m = min(ln, b - off)
+                out += rd(lcn * cl + off, m)
+                ln -= m
+                off = 0
+                if not ln:
+                    return out
+            else:
+                off -= b
+        raise Fail("NTFS: служебный файл короче, чем указано")
+
+    pieces, mftlen = collect(0, [(mft, max(1, -(-16 * rs // cl)))], True)
+    bruns, blen = collect(6, pieces, False)
+    if blen * 8 < n:
+        raise Fail("NTFS: карта занятых кластеров короче раздела")
+
+    used, flags, logruns, loglen = Bits(n), None, None, 0
+    step = max(rs, 4 << 20)
+    for off in range(0, mftlen // rs * rs, step):
+        chunk = mft_read(pieces, off, min(step, mftlen // rs * rs - off))
+        for i in range(0, len(chunk), rs):
+            head = chunk[i:i + 4]
+            if head == b"BAAD":
+                raise Fail("NTFS: повреждённая запись MFT, проверьте раздел в Windows (chkdsk /f)")
+            if head != b"FILE" or not chunk[i + 0x16] & 1:
+                continue
+            r, idx = ntfs_record(chunk[i:i + rs], sec), (off + i) // rs
+            for t, name, data, low, runs, ln in ntfs_attrs(r):
+                for lcn, cnt in runs:
+                    if lcn is not None:
+                        used.mark(lcn, cnt)
+                if idx == 3 and t == 0x70 and data:
+                    flags = struct.unpack_from("<H", data, 10)[0]
+                if idx == 2 and t == 0x80 and not name and low == 0:
+                    logruns, loglen = runs, ln
+    if flags is None or not logruns:
+        raise Fail("NTFS: не найдены служебные файлы $Volume и $LogFile")
+    if flags & 1:
+        raise Fail("NTFS помечена как требующая проверки. Проверьте раздел в Windows "
+                   "(chkdsk /f) и повторите")
+    ntfs_log(mft_read(logruns, 0, min(loglen, 1 << 17)))
+    # карту читаем после таблицы файлов; диск открыт монопольно, меняться ей некому
+    bitmap = mft_read(bruns, 0, (n + 7) // 8)
+    check_marked(used.b, bitmap)
+    return cl, 0, free_runs(bitmap, n), n
+
+
+def ntfs_log(d):
+    """Журнал NTFS должен быть закрыт: иначе карта на диске может быть старой."""
+    if not d.strip(b"\xff"):
+        return     # журнал очищен (так делает ntfs-3g)
+    best = None
+    for off in [0] + [1 << i for i in range(9, 17)]:
+        p = d[off:]
+        if p[:4] != b"RSTR":
+            continue
+        ra = struct.unpack_from("<H", p, 0x18)[0]
+        lsn, _, _, inuse, fl = struct.unpack_from("<QHHHH", p, ra)
+        if best is None or lsn > best[0]:
+            best = (lsn, inuse == 0xFFFF or bool(fl & 2))
+    if best is None or not best[1]:
+        raise Fail("NTFS не была отключена правильно (незакрытый журнал, гибернация или быстрый "
+                   "запуск Windows). Подключите диск в Windows, отключите его безопасно и повторите")
+
+
+def exfat(rd, size):
+    bs = rd(0, 512)
+    vol, fato, fatl, heap, n, root = struct.unpack_from("<QIIIII", bs, 72)
+    vflags, ss, cs, nf = struct.unpack_from("<HBBB", bs, 106)
+    if not 9 <= ss <= 12 or cs > 25 - ss or nf not in (1, 2):
+        raise Fail("exFAT: неверный загрузочный сектор")
+    sec, cl = 1 << ss, 1 << (ss + cs)
+    if vol * sec > size or heap * sec + n * cl > size or (n + 2) * 4 > fatl * sec:
+        raise Fail("exFAT: размер в загрузочном секторе больше раздела")
+    if vflags & 6:
+        raise Fail("exFAT помечена как отключённая неправильно. Проверьте раздел в Windows "
+                   "(chkdsk /f) или fsck.exfat и повторите")
+    fat = array.array("I", rd((fato + (fatl if vflags & 1 and nf == 2 else 0)) * sec, (n + 2) * 4))
+    if sys.byteorder == "big":
+        fat.byteswap()
+    used, bitmap = Bits(n), None
+
+    def extents(first, length, contiguous):
+        """Участки файла; кластеры сразу отмечаются занятыми."""
+        cnt = -(-length // cl) if length is not None else None
+        if contiguous:
+            used.mark(first - 2, cnt)
+            return [(first, cnt)]
+        out, c, k = [], first, 0
+        while cnt is None or k < cnt:
+            if not 2 <= c < n + 2 or k > n:
+                raise Fail("exFAT: повреждённая цепочка кластеров, проверьте раздел (chkdsk /f)")
+            if out and out[-1][0] + out[-1][1] == c:
+                out[-1][1] += 1
+            else:
+                out.append([c, 1])
+            k += 1
+            c = fat[c]
+            if c == 0xFFFFFFFF:
+                break
+        for a, b in out:
+            used.mark(a - 2, b)
+        return out
+
+    def load(ext, length=None):
+        d = b"".join(rd(heap * sec + (a - 2) * cl, b * cl) for a, b in ext)
+        return d if length is None else d[:length]
+
+    todo, seen = [(root, None, False)], set()
+    while todo:
+        first, length, cont = todo.pop()
+        if first in seen:
+            raise Fail("exFAT: каталог встречается дважды, проверьте раздел (chkdsk /f)")
+        seen.add(first)
+        d, isdir = load(extents(first, length, cont)), False
+        for i in range(0, len(d), 32):
+            t = d[i]
+            if t == 0:
+                break
+            fc, ln = struct.unpack_from("<IQ", d, i + 20)
+            if t in (0x81, 0x82):
+                e = extents(fc, ln, False)
+                if t == 0x81 and (d[i + 1] & 1) == (vflags & 1 if nf == 2 else 0):
+                    bitmap = load(e, ln)
+            elif t == 0x85:
+                isdir = bool(d[i + 4] & 0x10)
+            elif t & 0xC0 == 0xC0 and d[i + 1] & 1 and fc and ln:
+                if t == 0xC0 and isdir:
+                    todo.append((fc, ln, bool(d[i + 1] & 2)))
+                else:
+                    extents(fc, ln, bool(d[i + 1] & 2))
+    if bitmap is None or len(bitmap) * 8 < n:
+        raise Fail("exFAT: не найдена карта занятых кластеров")
+    check_marked(used.b, bitmap)
+    return cl, heap * sec, free_runs(bitmap, n), n
+
+
+def fat32(rd, size):
+    bs = rd(0, 512)
+    sec, spc, res, nf = struct.unpack_from("<HBHB", bs, 11)
+    total, fatl = struct.unpack_from("<II", bs, 32)
+    if sec not in (512, 1024, 2048, 4096) or not spc or nf not in (1, 2) or not fatl:
+        raise Fail("FAT32: неверный загрузочный сектор")
+    cl, data = sec * spc, (res + nf * fatl) * sec
+    n = (total * sec - data) // cl
+    if total * sec > size or (n + 2) * 4 > fatl * sec:
+        raise Fail("FAT32: размер в загрузочном секторе больше раздела")
+    fats = [rd((res + i * fatl) * sec, (n + 2) * 4) for i in range(nf)]
+    if not struct.unpack_from("<I", fats[0], 4)[0] & 0x08000000 or bs[0x41] & 1:
+        raise Fail("FAT32 помечена как отключённая неправильно. Проверьте раздел (chkdsk /f "
+                   "или fsck.fat) и повторите")
+    # кластер свободен, только если он свободен в обеих копиях FAT
+    f = fats[0]
+    if nf == 2 and fats[1] != f:
+        f = b"".join((int.from_bytes(f[i:i + (1 << 20)], "little") |
+                      int.from_bytes(fats[1][i:i + (1 << 20)], "little")).to_bytes(len(f[i:i + (1 << 20)]), "little")
+                     for i in range(0, len(f), 1 << 20))
+    out = []
+    for m in re.finditer(rb"\x00{4,}", f):
+        a, b = -(-m.start() // 4), m.end() // 4
+        if b > a >= 2:
+            out.append((a - 2, b - a))
+    return cl, data, out, n
+
+
+def detect(rd):
+    bs = rd(0, 512)
+    if bs[3:11] == b"NTFS    ":
+        return "NTFS", ntfs
+    if bs[3:11] == b"EXFAT   ":
+        return "exFAT", exfat
+    if bs[82:90] == b"FAT32   " and bs[510:512] == b"\x55\xaa":
+        return "FAT32", fat32
+    return None, None
+
+
+def free_space(disk, start, size):
+    """(название ФС, [(смещение на диске, длина)], свободно байт)."""
+    def rd(off, n):
+        if off + n > size:
+            raise Fail("структура файловой системы выходит за границы раздела")
+        return disk.read(start + off, n)
+    name, parse = detect(rd)
+    if not name:
+        return None, [], 0
+    try:
+        cl, base, runs, _ = parse(rd, size)
+    except (struct.error, IndexError):
+        raise Fail(f"{name}: служебные данные повреждены, проверьте раздел (chkdsk /f)")
+    ext = [(start + base + a * cl, c * cl) for a, c in runs]
+    if any(o < start or o + ln > start + size for o, ln in ext):
+        raise Fail("внутренняя проверка: участок выходит за границы раздела")
+    return name, ext, sum(c for _, c in runs) * cl
+
+
+# ---------------------------------------------------------------- сведения о системе
+
+def sysread(p, default=""):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def usb_parent(name):
+    p = os.path.realpath(f"/sys/block/{name}/device")
+    while p != "/":
+        if os.path.exists(p + "/idVendor"):
+            return p
+        p = os.path.dirname(p)
+    return None
+
+
+def disk_name(arg):
+    path = os.path.realpath(arg if "/" in arg else "/dev/" + arg)
+    name = os.path.basename(path)
+    if not os.path.exists(f"/sys/block/{name}"):
+        up = os.path.basename(os.path.dirname(os.path.realpath(f"/sys/class/block/{name}")))
+        if os.path.exists(f"/sys/block/{up}"):
+            raise Fail(f"{path} это раздел. Укажите диск /dev/{up}, а раздел ключом --partition")
+        raise Fail(f"{arg}: нет такого диска")
+    return name
+
+
+def partitions(name):
+    """[(имя, номер, смещение, размер)] по данным ядра."""
+    out = []
+    for p in os.listdir(f"/sys/block/{name}"):
+        d = f"/sys/block/{name}/{p}"
+        if os.path.exists(d + "/partition"):
+            out.append((p, int(sysread(d + "/partition")), int(sysread(d + "/start")) * 512,
+                        int(sysread(d + "/size")) * 512))
+    return sorted(out, key=lambda x: x[2])
+
+
+def mounts(name):
+    """Точки подключения диска и его разделов: {имя: [каталоги]}."""
+    devs = {sysread(f"/sys/block/{name}/dev"): name}
+    for p, *_ in partitions(name):
+        devs[sysread(f"/sys/block/{name}/{p}/dev")] = p
+    out = {}
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            a, b = line.split(" - ", 1)
+            a, src = a.split(), b.split()[1]
+            where = re.sub(r"\\(\d{3})", lambda m: chr(int(m[1], 8)), a[4])
+            who = devs.get(a[2])
+            if not who and src.startswith("/dev/"):    # ntfs-3g: свой номер устройства
+                r = os.path.basename(os.path.realpath(src))
+                who = r if r in devs.values() else None
+            if who:
+                out.setdefault(who, []).append(where)
+    return out
+
+
+def describe(name):
+    s, u = f"/sys/block/{name}", usb_parent(name)
+    d = {"name": name, "path": "/dev/" + name, "size": int(sysread(s + "/size", "0")) * 512,
+         "model": sysread(s + "/device/model"), "usb": bool(u),
+         "bridge": "", "usb_id": "", "serial": "", "iodd": False,
+         "mounts": mounts(name),
+         "partitions": [{"name": p, "number": n, "start": a, "size": z}
+                        for p, n, a, z in partitions(name)]}
+    if u:
+        d["bridge"] = " ".join(filter(None, (sysread(u + "/manufacturer"), sysread(u + "/product"))))
+        d["usb_id"] = sysread(u + "/idVendor") + ":" + sysread(u + "/idProduct")
+        d["serial"] = sysread(u + "/serial")
+        d["iodd"] = "iodd" in d["bridge"].lower() or "iodd" in sysread(s + "/device/vendor").lower()
+    return d
+
+
+def disks(everything=False):
+    out = []
+    for n in sorted(os.listdir("/sys/block")):
+        if re.match(r"sd[a-z]+$", n) and int(sysread(f"/sys/block/{n}/size", "0")):
+            d = describe(n)
+            if d["usb"] or everything:
+                out.append(d)
+    return out
+
+
+# ---------------------------------------------------------------- способ TRIM
+
+class Trimmer:
+    """Выбор и отправка команд. method: unmap или ata."""
+
+    def __init__(self, disk, method="auto"):
+        self.d, self.fd, self.notes, self.ident = disk, disk.fd, [], None
+        self.method, self.max_lba, self.max_desc, self.gran = None, 0, 1, 4096
+        lbp, lim = vpd(self.fd, 0xB2), vpd(self.fd, 0xB0)
+        self.unmap = len(lbp) > 5 and bool(lbp[5] & 0x80)
+        if len(lim) >= 32:
+            self.max_lba, self.max_desc, g = struct.unpack_from(">III", lim, 20)
+            if 0 < g * disk.sector <= 16 << 20:
+                self.gran = max(4096, g * disk.sector)
+        self.ata_ok = False
+        try:
+            self.ident = Identify(self.identify())
+            if not self.ident.trim:
+                self.notes.append("накопитель сообщает, что не поддерживает TRIM")
+            else:
+                self.check_mapping()
+                self.ata_ok = True
+        except Fail as e:
+            self.notes.append(f"ATA PASS-THROUGH: {e}")
+        if method == "unmap" or (method == "auto" and self.unmap):
+            self.method = "unmap"
+        elif self.ata_ok and method in ("auto", "ata"):
+            self.method = "ata"
+        if not self.unmap:
+            self.notes.insert(0, "мост не объявляет SCSI UNMAP")
+
+    def identify(self):
+        r = ata(self.fd, 0xEC, count=1, size=512, timeout=10)
+        if len(r) != 512:
+            raise Fail("мост не передал ответ IDENTIFY DEVICE")
+        return r
+
+    def check_mapping(self):
+        """Номера секторов USB и ATA должны совпадать, иначе TRIM сотрёт чужое."""
+        i, d = self.ident, self.d
+        if i.sector != d.sector:
+            raise Fail(f"сектор накопителя {i.sector}, а мост показывает {d.sector}: номера "
+                       "секторов не совпадают, TRIM опасен")
+        same = i.sectors * i.sector == d.size
+        good = 0
+        rnd = random.Random(1)
+        spots = [0, 1, 2, 2048, 4096] + [rnd.randrange(d.size // d.sector) for _ in range(40)]
+        for lba in spots:
+            if lba * d.sector + d.sector > d.size:
+                continue
+            a = d.read(lba * d.sector, d.sector)
+            if len(set(a)) < 3:
+                continue        # пустой сектор ничего не доказывает
+            try:
+                b = ata(self.fd, 0x24, lba=lba, count=1, size=d.sector, timeout=20)
+            except Fail:
+                break
+            if a != b:
+                raise Fail("мост сдвигает номера секторов: TRIM опасен")
+            good += 1
+            if good >= 4:
+                break
+        if not same and good < 2:
+            raise Fail("размер накопителя и размер, который показывает мост, различаются, а "
+                       "проверить номера секторов не удалось: TRIM опасен")
+
+    def commands(self, extents):
+        """Готовые порции: [(список (lba, секторов), байт)]."""
+        s = self.d.sector
+        if self.method == "ata":
+            per, one = 64, 65535
+            cap = per * one
+        else:
+            cap = min(self.max_lba or 1 << 21, (1 << 30) // s)
+            one = cap
+            per = max(1, min(self.max_desc or 1, 64))
+        batch, n = [], 0
+        for off, ln in extents:
+            lba, left = off // s, ln // s
+            while left:
+                if len(batch) == per or n >= cap:
+                    yield batch, n * s
+                    batch, n = [], 0
+                c = min(left, one, cap - n)
+                batch.append((lba, c))
+                lba, left, n = lba + c, left - c, n + c
+        if batch:
+            yield batch, n * s
+
+    def send(self, batch):
+        if self.method == "ata":
+            p = b"".join(struct.pack("<Q", lba | c << 48) for lba, c in batch)
+            ata(self.fd, 0x06, count=1, feature=1, data=p.ljust(512, b"\0"))
+        else:
+            p = b"".join(struct.pack(">QII", lba, c, 0) for lba, c in batch)
+            h = struct.pack(">HHI", len(p) + 6, len(p), 0)
+            scsi(self.fd, [0x42, 0, 0, 0, 0, 0, 0] + list(struct.pack(">H", len(p) + 8)) + [0],
+                 h + p, timeout=60)
+
+
+def align(extents, gran):
+    """Сжать участки до границ gran."""
+    out = []
+    for off, ln in extents:
+        a, b = -(-off // gran) * gran, (off + ln) // gran * gran
+        if b > a:
+            out.append((a, b - a))
+    return sorted(out)
+
+
+# ---------------------------------------------------------------- работа
+
+class Out:
+    """Вывод для человека или строки JSON для окна (--json)."""
+
+    def __init__(self, js):
+        self.js, self.stop, self.t = js, False, 0
+
+    def say(self, text):
+        print(json.dumps({"log": text}, ensure_ascii=False) if self.js else text, flush=True)
+
+    def data(self, **kw):
+        if self.js:
+            print(json.dumps(kw, ensure_ascii=False), flush=True)
+
+    def progress(self, done, total):
+        if time.time() - self.t < 0.3 and done < total:
+            return
+        self.t = time.time()
+        if self.js:
+            self.data(done=done, total=total)
+        elif sys.stdout.isatty():
+            print(f"\r{done * 100 // total:3d}%  {human(done)} из {human(total)}   ", end="\n" if done >= total else "", flush=True)
+
+    def stopped(self):
+        # окно просит остановиться строкой в stdin; закрытый stdin тоже остановка
+        if self.js and not self.stop and select.select([sys.stdin], [], [], 0)[0]:
+            self.stop = True
+        return self.stop
+
+
+def samples(disk, extents, count=256):
+    """Контрольные места: куски по 4 КБ вне очищаемых участков."""
+    gaps, p = [], 0
+    for a, ln in extents + [(disk.size, 0)]:
+        if a - p >= 4096:
+            gaps.append((p, a))
+        p = max(p, a + ln)
+    rnd, pos = random.Random(), {0}
+    for a, b in rnd.sample(gaps, min(len(gaps), count // 4)):
+        pos |= {-(-a // 4096) * 4096, b // 4096 * 4096 - 4096}    # вплотную к границам
+    acc, s = [], 0
+    for a, b in gaps:
+        s += b - a
+        acc.append(s)
+    while gaps and count > 0:
+        count -= 1
+        x = rnd.randrange(s)
+        i = bisect.bisect_right(acc, x)
+        pos.add((gaps[i][1] - (acc[i] - x)) // 4096 * 4096)
+    ok = [q for q in sorted(pos) if any(a <= q and q + 4096 <= b for a, b in
+          gaps[max(0, bisect.bisect_right(gaps, (q, 1 << 63)) - 1):][:1])]
+    return {q: disk.read(q, 4096) for q in ok}
+
+
+def verify(disk, control):
+    for q, d in control.items():
+        if disk.read(q, 4096) != d:
+            raise Fail(f"ВНИМАНИЕ: после TRIM изменились занятые данные (смещение {q}). Работа "
+                       "остановлена. Не пишите на этот диск и скопируйте с него важное")
+
+
+def open_disk(a, out, write):
+    name = disk_name(a.disk)
+    d = describe(name)
+    if not d["usb"] and not a.any_disk:
+        raise Fail(f"/dev/{name} не внешний диск USB. Для внутренних дисков есть fstrim; "
+                   "если нужен именно он, добавьте --any-disk")
+    m = mounts(name)
+    if m and a.unmount:
+        for p, dirs in m.items():
+            for w in reversed(dirs):
+                r = subprocess.run(["umount", "--", w], capture_output=True, text=True)
+                if r.returncode:
+                    raise Fail(f"не удалось отключить {w}: {r.stderr.strip()}")
+                out.say(f"Отключён {w}")
+        m = mounts(name)
+    if m and write:
+        raise Fail("разделы диска подключены: " + ", ".join(w for v in m.values() for w in v) +
+                   ". Отключите их или добавьте --unmount")
+    excl = write or not m
+    disk = Disk("/dev/" + name, excl=excl, write=write, wait=60 if a.unmount else 3)
+    try:
+        fcntl.ioctl(disk.fd, BLKFLSBUF, 0)
+    except OSError:
+        pass
+    return d, disk, not m
+
+
+def report(d, t, out):
+    i = t.ident
+    out.say(f"Диск: /dev/{d['name']}, {human(d['size'])}, {d['model']}")
+    if d["usb"]:
+        out.say(f"Мост USB: {d['bridge']} ({d['usb_id']}), серийный номер {d['serial'] or 'нет'}")
+    if i:
+        out.say(f"Накопитель: {i.model}, прошивка {i.firmware}, " +
+                ("SSD" if i.ssd else "тип не указан") + ", TRIM " + ("есть" if i.trim else "нет"))
+    for n in t.notes:
+        out.say(f"  {n}")
+    names = {"unmap": "SCSI UNMAP", "ata": "ATA PASS-THROUGH (DATA SET MANAGEMENT)"}
+    out.say("Способ TRIM: " + names.get(t.method, "не найден, TRIM через этот бокс невозможен"))
+
+
+def scan(d, disk, a, out):
+    """Свободные участки нужных разделов."""
+    parts = [(p["name"], p["number"], p["start"], p["size"]) for p in d["partitions"]]
+    if not parts:
+        parts = [(d["name"], 0, 0, disk.size)]
+    if a.partition is not None:
+        parts = [p for p in parts if p[1] == a.partition]
+        if not parts:
+            raise Fail(f"раздела {a.partition} на диске нет")
+    ext, bad = [], []
+    for name, _, start, size in parts:
+        try:
+            fs, e, free = free_space(disk, start, size)
+        except Fail as x:
+            out.say(f"Раздел {name}: пропущен. {x}")
+            bad.append(name)
+            continue
+        if not fs:
+            out.say(f"Раздел {name} ({human(size)}): файловая система не поддерживается, пропущен")
+            continue
+        out.say(f"Раздел {name} ({human(size)}, {fs}): свободно {human(free)}, участков {len(e)}")
+        ext += e
+    return ext, bad
+
+
+def cmd_list(a, out):
+    ds = disks(a.all)
+    if a.json:
+        out.data(disks=ds)
+        return 0
+    if not ds:
+        print("Внешних дисков USB не найдено.")
+    for d in ds:
+        print(f"{d['path']}  {human(d['size'])}  {d['model']}  {d['bridge']} {d['usb_id']}" +
+              ("  [iODD]" if d["iodd"] else ""))
+        for p in d["partitions"]:
+            m = d["mounts"].get(p["name"])
+            print(f"    {p['name']}  {human(p['size'])}" + (f"  подключён: {', '.join(m)}" if m else ""))
+    return 0
+
+
+def cmd_info(a, out):
+    d, disk, free = open_disk(a, out, False)
+    t = Trimmer(disk)
+    report(d, t, out)
+    if free:
+        scan(d, disk, a, out)
+    else:
+        out.say("Разделы подключены, свободное место не считалось.")
+    out.data(method=t.method)
+    return 0 if t.method else 3
+
+
+def run(t, extents, control, out, dry):
+    disk, total = t.d, sum(n for _, n in extents)
+    # непустые куски очищаемого места: по ним видно, что TRIM сработал
+    probe = {}
+    for off, ln in random.choices(extents, [n for _, n in extents], k=256):
+        off += random.randrange(ln // 4096) * 4096
+        b = disk.read(off, 4096)
+        if any(b):
+            probe[off] = b
+    done, first = 0, True
+    out.progress(0, total)
+    for batch, n in t.commands(extents):
+        if out.stopped():
+            out.say(f"Остановлено. Обработано {human(done)} из {human(total)}. Файлы не затронуты.")
+            break
+        if not dry:
+            try:
+                t.send(batch)
+            except Fail as e:
+                raise Fail(f"TRIM прерван после {human(done)}: {e}")
+            if first:
+                verify(disk, control)
+                first = False
+        done += n
+        out.progress(done, total)
+    if dry:
+        return done, None
+    os.fsync(disk.fd)
+    verify(disk, control)
+    gone = sum(1 for q, b in probe.items() if disk.read(q, 4096) != b)
+    return done, (gone, len(probe))
+
+
+def cmd_trim(a, out):
+    d, disk, _ = open_disk(a, out, True)
+    t = Trimmer(disk, a.method)
+    report(d, t, out)
+    if not t.method and not a.dry_run:
+        return 3
+    raw, bad = scan(d, disk, a, out)
+    ext = align(raw, t.gran)
+    total = sum(n for _, n in ext)
+    if not total:
+        out.say("Очищать нечего.")
+        return 4 if bad else 0
+    if a.dry_run:
+        out.say(f"Пробный прогон: было бы очищено {human(total)}, на диск ничего не отправлено.")
+        out.data(ok=True)
+        return 0
+    out.say(f"Очистка {human(total)} свободного места, файлы остаются. Не отключайте диск.")
+    control = samples(disk, ext)
+    done, seen = run(t, ext, control, out, False)
+    out.say(f"Готово: очищено {human(done)}. Контрольные места занятых данных ({len(control)}) не изменились.")
+    if seen[1] and seen[0]:
+        out.say(f"TRIM подтверждён: из {seen[1]} проверенных непустых мест очистились {seen[0]}.")
+    elif seen[1]:
+        out.say("Команды приняты, но старые данные в свободном месте ещё читаются. Так бывает у SSD, "
+                "которые не обещают нули после TRIM, и у мостов, которые принимают команду впустую.")
+    else:
+        out.say("Проверенные участки и раньше были пустыми, увидеть действие TRIM на них нельзя.")
+    out.say("Оставьте диск включённым на 20-60 минут: SSD приводит память в порядок сам.")
+    out.data(ok=True)
+    return 4 if bad else 0
+
+
+def cmd_erase(a, out):
+    d, disk, _ = open_disk(a, out, True)
+    t = Trimmer(disk, a.method)
+    report(d, t, out)
+    if not t.method:
+        return 3
+    key = d["serial"][-4:] or d["name"]
+    if a.confirm is None and sys.stdin.isatty() and not a.json:
+        print(f"\nВСЕ ДАННЫЕ на /dev/{d['name']} ({human(d['size'])}) будут потеряны без возможности восстановления.")
+        a.confirm = input(f"Чтобы продолжить, введите {key}: ").strip()
+    if a.confirm != key:
+        raise Fail("подтверждение не совпало, диск не тронут")
+    done, seen = run(t, align([(0, disk.size)], t.gran), {}, out, False)
+    out.say(f"Готово: TRIM всего диска, {human(done)}.")
+    if seen[1] and not seen[0]:
+        out.say("Старые данные ещё читаются: накопитель не обещает нули после TRIM, это не "
+                "гарантированное стирание.")
+    try:
+        fcntl.ioctl(disk.fd, BLKRRPART)
+    except OSError:
+        pass
+    out.say("Диск нужно заново разметить и отформатировать (для iODD: NTFS или exFAT).")
+    out.data(ok=True)
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="iodd-trim-cli", description="TRIM для SSD во внешних боксах USB "
+                                "(iODD и другие). Файлы при обычном TRIM остаются на месте.",
+                                epilog="Коды выхода: 0 готово, 1 ошибка, 3 бокс не пропускает TRIM, "
+                                "4 часть разделов пропущена.")
+    p.add_argument("--version", action="version", version="iodd-trim " + VERSION)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="КОМАНДА")
+
+    def add(name, fn, text):
+        s = sub.add_parser(name, help=text, description=text)
+        s.set_defaults(fn=fn)
+        s.add_argument("--json", action="store_true", help="вывод для окна iodd-trim")
+        if name != "list":
+            s.add_argument("disk", metavar="ДИСК", help="например /dev/sdf")
+            s.add_argument("--any-disk", action="store_true", help="разрешить диск не на USB")
+            s.add_argument("--unmount", action="store_true", help="сначала отключить разделы диска")
+        return s
+    add("list", cmd_list, "показать внешние диски").add_argument("--all", action="store_true",
+                                                                help="все диски, не только USB")
+    add("info", cmd_info, "проверить, пропускает ли бокс TRIM (только чтение)").add_argument(
+        "--partition", type=int, metavar="N", help="только раздел N")
+    s = add("trim", cmd_trim, "очистить свободное место, файлы остаются")
+    s.add_argument("--partition", type=int, metavar="N", help="только раздел N")
+    s.add_argument("--dry-run", action="store_true", help="только посчитать")
+    s.add_argument("--method", choices=("auto", "unmap", "ata"), default="auto",
+                   help="способ TRIM (по умолчанию выбирается сам)")
+    s = add("erase", cmd_erase, "TRIM всего диска: ВСЕ ДАННЫЕ БУДУТ ПОТЕРЯНЫ")
+    s.add_argument("--confirm", metavar="ЗНАКИ", help="последние 4 знака серийного номера бокса")
+    s.add_argument("--method", choices=("auto", "unmap", "ata"), default="auto", help="способ TRIM")
+    a = p.parse_args()
+    out = Out(a.json)
+
+    def on_signal(*_):
+        out.stop = True      # закончить текущую команду и выйти
+    if a.cmd in ("trim", "erase"):
+        signal.signal(signal.SIGINT, on_signal)
+        signal.signal(signal.SIGTERM, on_signal)
+    try:
+        return a.fn(a, out)
+    except (Fail, NeedRoot) as e:
+        e = str(e) or "нужны права администратора: запустите от root"
+        if a.json:
+            out.data(error=e)
+        else:
+            print(f"iodd-trim-cli: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(1)

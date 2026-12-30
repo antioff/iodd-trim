@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=iODD TRIM
+Name[ru]=iODD TRIM: очистка SSD
+Comment=TRIM free space of SSDs in iODD and other USB enclosures
+Comment[ru]=TRIM свободного места SSD во внешних боксах iODD и других
+Exec=iodd-trim
+Icon=iodd-trim
+Terminal=false
+Categories=System;Filesystem;Qt;
+Keywords=ssd;trim;iodd;usb;
+Keywords[ru]=ssd;trim;iodd;диск;

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <action id="org.altlinux.iodd-trim">
+    <description>TRIM an SSD in a USB enclosure</description>
+    <description xml:lang="ru">TRIM для SSD во внешнем боксе USB</description>
+    <message>Authentication is required to work with the disk directly</message>
+    <message xml:lang="ru">Для прямой работы с диском нужен пароль администратора</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/iodd-trim-cli</annotate>
+  </action>
+</policyconfig>

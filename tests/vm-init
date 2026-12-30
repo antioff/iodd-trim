@@ -1,0 +1,77 @@
+#!/bin/bash
+# Проверка в виртуальной машине QEMU: этот файл запускается как /init.
+# Диски: sda SSD на AHCI (TRIM через ATA PASS-THROUGH), sdb SSD на USB
+# (SCSI UNMAP). На каждом три раздела с файлами: NTFS, exFAT, FAT32.
+export PATH=/usr/bin:/usr/sbin PYTHONDONTWRITEBYTECODE=1 LANG=C.UTF-8 PYTHONUTF8=1
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+exec </dev/null >/dev/ttyS0 2>&1
+while read -r m; do insmod /m/$m || echo "insmod $m: $?"; done < /mods
+sleep 4
+T=iodd-trim-cli bad=0
+ok() { if [ "$1" = 0 ]; then echo "ok: $2"; else echo "FAIL: $2"; bad=1; fi; }
+$T list --all
+fill() {   # каталог: файлы, подкаталоги, удаление каждого третьего
+	mkdir -p "$1/iso/sub"
+	python3 - "$1" <<'P'
+import os,random,sys
+r=random.Random(len(sys.argv[1]))
+fs=[open(f"{sys.argv[1]}/iso/{'sub/' if i%2 else ''}файл{i}.iso","wb") for i in range(60)]
+for k in range(12):          # пишем вперемежку: файлы разбиваются на части
+    for f in fs: f.write(os.urandom(r.choice([5000,70000,300000])))
+for f in fs: os.fsync(f.fileno()); f.close()
+for i in range(0,60,3): os.unlink(f"{sys.argv[1]}/iso/{'sub/' if i%2 else ''}файл{i}.iso")
+P
+}
+sums() { (cd "$1" && find . -type f -print0 | sort -z | xargs -0 sha256sum); }
+for d in sda sdb; do
+	printf 'label: gpt\nsize=400M\nsize=400M\nsize=400M\n' | sfdisk -q /dev/$d; sleep 1
+	mkntfs -Q -q /dev/${d}1; mkfs.exfat -q /dev/${d}2; mkfs.fat -F32 /dev/${d}3 >/dev/null
+	n=0
+	for t in ntfs3 exfat vfat; do
+		n=$((n+1)); [ $d$n = sdb1 ] && t=ntfs-3g
+		if [ $t = ntfs-3g ]; then ntfs-3g /dev/$d$n /mnt; else mount -t $t -o iocharset=utf8 /dev/$d$n /mnt || mount -t $t /dev/$d$n /mnt; fi
+		fill /mnt; sums /mnt > /tmp/$d$n; umount /mnt
+	done
+done
+sleep 2
+run() {     # диск, ключи
+	d=$1; shift
+	mount -t exfat /dev/${d}2 /mnt
+	$T trim /dev/$d --any-disk "$@" >/tmp/o 2>&1; [ $? = 1 ]; ok $? "$d: подключённый раздел, отказ"; cat /tmp/o
+	$T trim /dev/$d --any-disk --unmount --dry-run "$@"; ok $? "$d: пробный прогон с отключением"
+	$T info /dev/$d --any-disk; ok $? "$d: info"
+	$T trim /dev/$d --any-disk "$@" | tee_ /tmp/o; ok ${PIPESTATUS[0]} "$d: trim"
+	grep -q 'TRIM подтверждён' /tmp/o; ok $? "$d: свободное место обнулилось"
+	n=0
+	for t in ntfs3 exfat vfat; do
+		n=$((n+1)); mount -t $t -o ro,iocharset=utf8 /dev/$d$n /mnt || mount -t $t -o ro /dev/$d$n /mnt
+		sums /mnt | diff -q - /tmp/$d$n; ok $? "$d$n: файлы целы"; umount /mnt
+	done
+	fsck.exfat -n /dev/${d}2 | head -2; fsck.fat -n /dev/${d}3 | tail -n1
+}
+tee_() { python3 -c "
+import sys
+f=open('$1','w')
+for l in sys.stdin: sys.stdout.write(l); f.write(l)"; }
+run sda --method ata
+run sdb
+# грязная NTFS: признак «нужна проверка» и подмена карты
+python3 - <<'P'
+import importlib.machinery as m, importlib.util as u, struct, sys
+ld=m.SourceFileLoader("cli","/usr/bin/iodd-trim-cli"); C=u.module_from_spec(u.spec_from_loader("cli",ld)); ld.exec_module(C)
+p={q[0]:q for q in C.partitions("sda")}["sda1"]
+d=C.Disk("/dev/sda"); bs=d.read(p[2],512)
+cl=struct.unpack_from("<H",bs,11)[0]*bs[13]; mft=struct.unpack_from("<Q",bs,0x30)[0]*cl
+r=C.ntfs_record(d.read(p[2]+mft+6*1024,1024),512)
+lcn=[a for a in C.ntfs_attrs(r) if a[0]==0x80][0][4][0][0]
+open("/tmp/bmp","w").write(str(p[2]+lcn*cl))
+P
+B=$(cat /tmp/bmp); dd if=/dev/zero of=/dev/sda bs=4096 seek=$((B/4096)) count=1 conv=notrunc status=none; sync
+$T trim /dev/sda --any-disk --method ata --partition 1 >/tmp/o; [ $? = 4 ]; ok $? "испорченная карта NTFS: отказ"; cat /tmp/o
+$T erase /dev/sdb --confirm нет; [ $? = 1 ]; ok $? "erase без подтверждения: отказ"
+S=$(cat /sys/bus/usb/devices/*/serial | grep -v : | head -n1)
+$T erase /dev/sdb --confirm "${S: -4}"; ok $? "erase"
+[ "$(head -c 100M /dev/sdb | tr -d '\0' | head -c 1 | sha256sum)" = "$(head -c 0 /dev/null | sha256sum)" ]; ok $? "диск пуст"
+dmesg | grep -iE 'reset|error|fail' | head
+echo "RESULT bad=$bad"
+poweroff -f

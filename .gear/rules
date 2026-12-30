@@ -1,0 +1,3 @@
+# Правила gear для iodd-trim (AltLinux): все исходники свои, лежат в этом git.
+spec: .gear/iodd-trim.spec
+tar: . name=@name@-@version@ exclude=.gear

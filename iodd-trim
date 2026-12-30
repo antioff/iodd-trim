@@ -1,0 +1,272 @@
+#!/usr/bin/python3
+# iodd-trim: окно программы TRIM для SSD во внешних боксах USB (iODD и другие).
+#
+# С диском окно само не работает: каждое действие это запуск iodd-trim-cli
+# с ключом --json через pkexec, поэтому в окне и в терминале поведение
+# одинаковое. Остановка: строка в stdin (сигнал чужому процессу root послать
+# нельзя), закрытие окна закрывает stdin, и программа тоже останавливается.
+import json
+import os
+import subprocess
+import sys
+
+from PyQt6.QtCore import QProcess, Qt, QTimer
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QHBoxLayout,
+                             QHeaderView, QInputDialog, QLabel, QMainWindow, QMessageBox,
+                             QPlainTextEdit, QProgressBar, QPushButton, QTableWidget,
+                             QTableWidgetItem, QVBoxLayout, QWidget)
+
+# IODD_TRIM_CLI: другая команда вместо «pkexec iodd-trim-cli» (для проверки)
+CLI = os.environ.get("IODD_TRIM_CLI", "/usr/bin/iodd-trim-cli")
+ROOT = [] if "IODD_TRIM_CLI" in os.environ or os.geteuid() == 0 else ["pkexec"]
+
+
+def human(n):
+    for u in ("Б", "КБ", "МБ", "ГБ"):
+        if n < 1024:
+            return f"{n:.1f} {u}".replace(".", ",")
+        n /= 1024
+    return f"{n:.2f} ТБ".replace(".", ",")
+
+
+class Window(QMainWindow):
+    HEAD = ["Диск", "Объём", "Бокс", "Серийный номер", "Разделы"]
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("iODD TRIM: очистка SSD во внешних боксах")
+        self.setWindowIcon(QIcon.fromTheme("iodd-trim"))
+        self.resize(860, 600)
+        self.disks, self.buf, self.error, self.result = [], b"", "", False
+        self.erasing = False
+
+        self.table = QTableWidget(0, len(self.HEAD))
+        self.table.setHorizontalHeaderLabels(self.HEAD)
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.itemSelectionChanged.connect(self.update_buttons)
+
+        self.unmount = QCheckBox("Отключить разделы диска перед работой")
+        self.unmount.setChecked(True)
+        self.b_refresh = QPushButton("Обновить список")
+        self.b_info = QPushButton("Проверить бокс")
+        self.b_info.setToolTip("Узнать, пропускает ли бокс TRIM. Только чтение.")
+        self.b_dry = QPushButton("Пробный прогон")
+        self.b_dry.setToolTip("Посчитать свободное место, ничего не отправляя на диск.")
+        self.b_trim = QPushButton("Очистить свободное место")
+        self.b_trim.setToolTip("TRIM свободного места. Файлы остаются.")
+        self.b_trim.setDefault(True)
+        self.b_erase = QPushButton("Стереть весь диск…")
+        self.b_stop = QPushButton("Остановить")
+        self.b_refresh.clicked.connect(self.refresh)
+        self.b_info.clicked.connect(lambda: self.start("info"))
+        self.b_dry.clicked.connect(lambda: self.start("trim", "--dry-run", *self.um()))
+        self.b_trim.clicked.connect(self.trim)
+        self.b_erase.clicked.connect(self.erase)
+        self.b_stop.clicked.connect(self.stop)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.status = QLabel()
+        self.log = QPlainTextEdit(readOnly=True)
+
+        row = QHBoxLayout()
+        for b in (self.b_info, self.b_dry, self.b_trim, self.b_stop):
+            row.addWidget(b)
+        row.addStretch()
+        row.addWidget(self.b_erase)
+        top = QHBoxLayout()
+        top.addWidget(self.unmount)
+        top.addStretch()
+        top.addWidget(self.b_refresh)
+        v = QVBoxLayout()
+        v.addWidget(self.table, 2)
+        v.addLayout(top)
+        v.addLayout(row)
+        v.addWidget(self.bar)
+        v.addWidget(self.status)
+        v.addWidget(self.log, 3)
+        w = QWidget()
+        w.setLayout(v)
+        self.setCentralWidget(w)
+
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
+        self.proc.readyReadStandardOutput.connect(self.on_out)
+        self.proc.finished.connect(self.on_finished)
+        self.proc.errorOccurred.connect(self.on_start_error)
+        self.refresh()
+
+    # --- список дисков
+    def refresh(self):
+        old = self.disk()
+        try:
+            r = subprocess.run([CLI, "list", "--json"], capture_output=True, text=True, timeout=20)
+            self.disks = json.loads(r.stdout)["disks"]
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+            self.disks = []
+            self.log.appendPlainText(f"Не удалось получить список дисков: {e}")
+        self.table.setRowCount(len(self.disks))
+        for i, d in enumerate(self.disks):
+            parts = []
+            for p in d["partitions"]:
+                m = d["mounts"].get(p["name"])
+                parts.append(f"{p['name']} {human(p['size'])}" + (f" ({', '.join(m)})" if m else ""))
+            for k, t in enumerate((d["path"], human(d["size"]), d["bridge"], d["serial"], "; ".join(parts))):
+                self.table.setItem(i, k, QTableWidgetItem(t))
+        # выбрать прежний диск; если его нет, единственный iODD
+        want = [i for i, d in enumerate(self.disks) if old and d["path"] == old["path"] and d["serial"] == old["serial"]]
+        if not old:
+            iodd = [i for i, d in enumerate(self.disks) if d["iodd"]]
+            want = iodd if len(iodd) == 1 else []
+        self.table.clearSelection()
+        if want:
+            self.table.selectRow(want[0])
+        if not self.busy():
+            self.status.setText("Выберите диск." if self.disks else "Внешних дисков USB не найдено.")
+        self.update_buttons()
+
+    def disk(self):
+        r = self.table.selectionModel().selectedRows() if self.table.selectionModel() else []
+        return self.disks[r[0].row()] if r and r[0].row() < len(self.disks) else None
+
+    def um(self):
+        return ["--unmount"] if self.unmount.isChecked() else []
+
+    def busy(self):
+        return self.proc.state() != QProcess.ProcessState.NotRunning
+
+    def update_buttons(self):
+        b, d = self.busy(), self.disk()
+        for w in (self.b_info, self.b_dry, self.b_trim, self.b_erase):
+            w.setEnabled(bool(d) and not b)
+        for w in (self.table, self.b_refresh, self.unmount):
+            w.setEnabled(not b)
+        self.b_stop.setEnabled(b)
+
+    # --- действия
+    def ask(self, title, text):
+        return QMessageBox.question(self, title, text) == QMessageBox.StandardButton.Yes
+
+    def ask_key(self, text):
+        return QInputDialog.getText(self, "Стереть весь диск", text)
+
+    def trim(self):
+        d = self.disk()
+        if self.ask("Очистить свободное место",
+                    f"Очистить свободное место на {d['path']} ({d['bridge']}, {human(d['size'])})?\n\n"
+                    "Файлы останутся на месте. Удалённые раньше файлы восстановить будет уже нельзя. "
+                    "Не отключайте диск до конца работы."):
+            self.start("trim", *self.um())
+
+    def erase(self):
+        d = self.disk()
+        key = d["serial"][-4:] or d["name"]
+        text, ok = self.ask_key(
+            f"ВСЕ ДАННЫЕ на {d['path']} ({d['bridge']}, {human(d['size'])}) будут потеряны\n"
+            f"без возможности восстановления.\n\nЧтобы продолжить, введите {key}:")
+        if ok:
+            self.erasing = True
+            self.start("erase", "--confirm", text.strip(), *self.um())
+
+    def start(self, cmd, *args):
+        d = self.disk()
+        # буква диска могла смениться, пока окно было открыто
+        now = json.loads(subprocess.run([CLI, "list", "--json"], capture_output=True, text=True).stdout or '{"disks": []}')
+        if not any((x["path"], x["serial"], x["size"]) == (d["path"], d["serial"], d["size"]) for x in now["disks"]):
+            self.status.setText("Диск отключён или сменился. Выберите его заново.")
+            self.refresh()
+            return
+        self.buf, self.error, self.result = b"", "", False
+        self.bar.setRange(0, 0)
+        self.log.appendPlainText("")
+        self.status.setText({"info": "Проверка бокса…", "erase": "Стирание…"}.get(cmd, "Работа с диском…"))
+        a = ROOT + [CLI, cmd, "--json", d["path"], *args]
+        self.proc.start(a[0], a[1:])
+        self.update_buttons()
+
+    def stop(self):
+        self.proc.write(b"stop\n")
+        self.status.setText("Останавливается после текущей команды…")
+
+    # --- ответы iodd-trim-cli
+    def on_out(self):
+        self.buf += bytes(self.proc.readAllStandardOutput())
+        *lines, self.buf = self.buf.split(b"\n")
+        for line in lines:
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if "log" in m:
+                self.log.appendPlainText(m["log"])
+            if "error" in m:
+                self.error = m["error"]
+                self.log.appendPlainText("Ошибка: " + self.error)
+            if "ok" in m:
+                self.result = True
+            if m.get("total"):
+                self.bar.setRange(0, 1000)
+                self.bar.setValue(m["done"] * 1000 // m["total"])
+                self.status.setText(f"{human(m['done'])} из {human(m['total'])}")
+
+    def on_finished(self, code, _status=None):
+        self.on_out()
+        err = bytes(self.proc.readAllStandardError()).decode("utf-8", "replace").strip()
+        self.bar.setRange(0, 1000)
+        self.erasing = False
+        if ROOT and code in (126, 127) and not self.error:
+            text = "Доступ не получен: пароль администратора не введён."
+        elif self.error:
+            text = "Ошибка. Подробности в журнале."
+            QTimer.singleShot(0, lambda e=self.error: self.warn(e))
+        elif code == 0:
+            text = "Готово."
+        elif code == 3:
+            text = "Бокс не пропускает TRIM."
+        elif code == 4:
+            text = "Готово, но часть разделов пропущена. Подробности в журнале."
+        else:
+            text = f"Программа завершилась с кодом {code}."
+            if err:
+                self.log.appendPlainText(err)
+        self.refresh()
+        self.status.setText(text)
+
+    def on_start_error(self, e):
+        if e == QProcess.ProcessError.FailedToStart:
+            self.bar.setRange(0, 1000)
+            self.status.setText("Не удалось запустить " + (ROOT + [CLI])[0])
+            self.update_buttons()
+
+    def warn(self, text):
+        QMessageBox.warning(self, "iODD TRIM", text)
+
+    def closeEvent(self, ev):
+        if self.busy():
+            if not self.ask("Идёт работа", "Остановить работу и закрыть окно? Файлы не пострадают."
+                            if not self.erasing else "Остановить стирание и закрыть окно?"):
+                ev.ignore()
+                return
+            self.proc.write(b"stop\n")
+            self.proc.closeWriteChannel()
+            self.proc.waitForFinished(65000)
+        ev.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setApplicationName("iodd-trim")
+    app.setDesktopFileName("iodd-trim")
+    w = Window()
+    w.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
